@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.application import Application
-from core.constants import APP_VERSION
+from core.constants import APP_VERSION, RECONNECT_WS_TIMER
 from utils.cipher_manager import CipherManager
 
 
@@ -99,6 +99,78 @@ class TestFreshLoginDigestPersistence(unittest.TestCase):
         expected_digest = CipherManager.string_to_sha3_512_lowercase_hex(self.RAW_PASSWORD)
         self.assertEqual(self.app.config.data["password"], expected_digest)
         self.assertNotEqual(self.app.config.data["password"], self.RAW_PASSWORD)
+
+
+def _saved_credential_app():
+    app = Application.__new__(Application)
+    app.config = MagicMock()
+    app.config.data = {
+        "cookie": {"JSESSIONID": "saved"},
+        "save_password": True,
+        "cipher_enabled": False,
+        "password": "storeddigest",
+        "hashed_password": None,
+        "server_mode": "P2S",
+        "server_url": "http://127.0.0.1:8080",
+    }
+    app.stomp_manager = MagicMock()
+    app.p2p_manager = MagicMock()
+    app.request_manager = MagicMock()
+    app.request_manager.get_csrf_token.return_value = "csrf"
+    app.request_manager.get_server_mode.return_value = "P2S"
+    app.request_manager.maxsize.return_value = 100
+    app.cipher_manager = MagicMock()
+    return app
+
+
+class TestSavedCredentialLoginWhileServerUnreachable(unittest.TestCase):
+    """At boot the server name may not resolve yet. A saved-credential login
+    that cannot reach the server is retried every RECONNECT_WS_TIMER seconds,
+    with no dialog, because nobody is there to dismiss one."""
+
+    def test_retries_without_dialog_until_server_is_reachable(self):
+        app = _saved_credential_app()
+        app.stomp_manager.connect.side_effect = [
+            (False, "timed out"),
+            (True, "ok"),
+        ]
+        unreachable = []
+
+        def login():
+            if len(unreachable) < 2:
+                unreachable.append(True)
+                app.request_manager.last_login_unreachable = True
+                return False, "Failed to resolve", None
+            app.request_manager.last_login_unreachable = False
+            return True, "", {"JSESSIONID": "new"}
+
+        app.request_manager.login.side_effect = login
+        with patch("core.application.CustomDialog") as dialog, patch(
+            "core.application.LoginForm"
+        ) as form, patch("core.application.time.sleep") as sleep:
+            app.authenticate_and_connect()
+
+        dialog.assert_not_called()
+        form.assert_not_called()
+        self.assertEqual(app.request_manager.login.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(RECONNECT_WS_TIMER)
+        self.assertEqual(app.config.data["cookie"], {"JSESSIONID": "new"})
+
+    def test_rejected_saved_credentials_still_show_the_dialog(self):
+        app = _saved_credential_app()
+        app.stomp_manager.connect.return_value = (False, "rejected")
+        app.request_manager.last_login_unreachable = False
+        app.request_manager.login.return_value = (False, "Login failed: 401", None)
+        with patch("core.application.CustomDialog") as dialog, patch(
+            "core.application.LoginForm"
+        ) as form, patch("core.application.time.sleep"):
+            form.return_value.mainloop.side_effect = SystemExit
+            with self.assertRaises(SystemExit):
+                app.authenticate_and_connect()
+
+        dialog.assert_called_once()
+        self.assertIn("Login failed: 401", dialog.call_args.args[0])
 
 
 class TestVersionUpdateStatus(unittest.TestCase):

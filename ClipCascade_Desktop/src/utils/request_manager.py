@@ -10,6 +10,7 @@ from utils.ssl_helper import requests_verify_arg
 class RequestManager:
     def __init__(self, config: Config):
         self.config = config
+        self.last_login_unreachable = False
 
     def _verify(self):
         return requests_verify_arg(self.config)
@@ -22,6 +23,7 @@ class RequestManager:
         return f"JSESSIONID={cookie.get('JSESSIONID', '')};"
 
     def login(self) -> tuple[bool, str, dict]:
+        self.last_login_unreachable = False
         try:
             session = requests.Session()
 
@@ -63,6 +65,11 @@ class RequestManager:
                 msg = f"Login failed: {response.status_code}"
                 logging.error(msg)
                 return False, msg, None
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            self.last_login_unreachable = True
+            msg = f"An error occurred during login: {e}"
+            logging.error(msg)
+            return False, msg, None
         except Exception as e:
             msg = f"An error occurred during login: {e}"
             logging.error(msg)

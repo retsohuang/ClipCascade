@@ -1,5 +1,6 @@
 import logging
 import sys
+import time
 
 
 from core.constants import *
@@ -161,9 +162,18 @@ class Application:
                     CipherManager.string_to_sha3_512_lowercase_hex(raw_password)
                 )  # Hash the password
 
-            login_successful, msg_login, self.config.data["cookie"] = (
-                self.request_manager.login()
-            )
+            login_successful, msg_login, cookie = self.request_manager.login()
+            if (
+                not login_successful
+                and not display_login_success_dialog
+                and self.request_manager.last_login_unreachable
+            ):
+                # Unattended start (e.g. at boot, before MagicDNS resolves):
+                # nobody is there to dismiss a dialog, so retry quietly.
+                used_saved_credentials = False
+                time.sleep(RECONNECT_WS_TIMER)
+                continue
+            self.config.data["cookie"] = cookie
             if login_successful:
                 self.config.data["csrf_token"] = self.request_manager.get_csrf_token()
                 self.config.data["server_mode"] = self.request_manager.get_server_mode()
